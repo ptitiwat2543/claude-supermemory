@@ -53,6 +53,7 @@ function getGitRepoInfo(cwd) {
       cwd,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     }).trim();
     const normalizedRemote = normalizeGitRemote(remoteUrl);
     const displayRemote = remoteUrl.replace(/\/+$/, '').replace(/\.git$/i, '');

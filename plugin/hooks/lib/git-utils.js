@@ -10,6 +10,7 @@ function getGitRoot(cwd) {
         cwd,
         encoding: 'utf-8',
         stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
       }).trim();
       return gitRoot || null;
     }
@@ -18,6 +19,7 @@ function getGitRoot(cwd) {
       cwd,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     }).trim();
 
     if (gitCommonDir === '.git') {
@@ -25,6 +27,7 @@ function getGitRoot(cwd) {
         cwd,
         encoding: 'utf-8',
         stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
       }).trim();
       return gitRoot || null;
     }
@@ -42,6 +45,7 @@ function getGitRoot(cwd) {
       cwd,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     }).trim();
     return gitRoot || null;
   } catch {
