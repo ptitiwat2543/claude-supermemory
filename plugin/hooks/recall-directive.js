@@ -24,6 +24,7 @@ const {
 } = require('./lib/session-state');
 const { getSkipReason } = require('./lib/session-scope');
 const { readStdin, writeOutput } = require('./lib/stdin');
+const { settleAuth } = require('./lib/auth');
 
 // Recall is performed HERE, not delegated to the model: the hook searches
 // supermemory with the prompt itself and injects the top matches, so recall
@@ -34,7 +35,25 @@ const MAX_QUERY_LENGTH = 500;
 const MAX_RESULTS = 15;
 const MAX_RESULT_CHARS = 300;
 const MIN_SIMILARITY = 0.55;
-const SEARCH_TIMEOUT_MS = 4000;
+// Claude Code kills this hook at its 5 s timeout and throws the output away.
+// Finish before that, counted from process start, so a slow API or a busy
+// machine costs one recall instead of an error banner.
+const HOOK_DEADLINE_MS = 4200;
+const OUTPUT_RESERVE_MS = 300;
+
+// The host reads a single JSON object; once one answer is out, later ones from
+// a slower code path must not follow it.
+let answered = false;
+
+function emit(data) {
+  if (answered) return;
+  answered = true;
+  writeOutput(data);
+}
+
+function remainingMs() {
+  return Math.floor(HOOK_DEADLINE_MS - process.uptime() * 1000);
+}
 const MAX_SEEN_HASHES = 500;
 
 function shouldSkip(prompt) {
@@ -131,7 +150,7 @@ When one of these shapes your answer, credit it naturally with the ◪ prefix (e
 </supermemory-recall>`;
 }
 
-async function main() {
+async function recall() {
   const settings = loadSettings();
 
   try {
@@ -139,7 +158,7 @@ async function main() {
     const skipReason = getSkipReason(input, settings);
     if (skipReason) {
       debugLog(settings, 'Supermemory skipped', { reason: skipReason });
-      writeOutput({ continue: true, suppressOutput: true });
+      emit({ continue: true, suppressOutput: true });
       return;
     }
     const cwd = input.cwd || process.cwd();
@@ -147,7 +166,7 @@ async function main() {
     const { directive } = getRecallConfig(cwd);
 
     if (directive) {
-      writeOutput({
+      emit({
         hookSpecificOutput: {
           hookEventName: 'UserPromptSubmit',
           additionalContext: directive,
@@ -157,19 +176,18 @@ async function main() {
     }
 
     if (shouldSkip(prompt)) {
-      writeOutput({ continue: true, suppressOutput: true });
+      emit({ continue: true, suppressOutput: true });
       return;
     }
 
     const namespace = getNamespace(cwd);
     const query = prompt.slice(0, MAX_QUERY_LENGTH);
     const projectConfig = loadProjectConfig(cwd);
-    const requestStarted = Date.now();
     let apiKey;
     try {
       apiKey = await getAuthToken(cwd, projectConfig, 1000);
     } catch {
-      writeOutput({ continue: true, suppressOutput: true });
+      emit({ continue: true, suppressOutput: true });
       return;
     }
     const baseUrl = getBaseUrl(cwd, projectConfig);
@@ -182,10 +200,7 @@ async function main() {
       debugLog(settings, 'Recall served from the recent-query cache');
     } else {
       const response = await searchMemories(baseUrl, apiKey, namespace, query, {
-        timeoutMs: Math.max(
-          1,
-          SEARCH_TIMEOUT_MS - (Date.now() - requestStarted),
-        ),
+        timeoutMs: Math.max(1, remainingMs() - OUTPUT_RESERVE_MS),
         apiVersion: getApiVersion(cwd, projectConfig),
       });
 
@@ -240,7 +255,7 @@ async function main() {
       // earlier this session.
       if (results.length === 0 && sessionDir && !discoverySent(sessionDir)) {
         markDiscoverySent(sessionDir);
-        writeOutput({
+        emit({
           systemMessage: `${BRAND} ${gray('·')} no memories yet for this project`,
           hookSpecificOutput: {
             hookEventName: 'UserPromptSubmit',
@@ -249,7 +264,7 @@ async function main() {
         });
         return;
       }
-      writeOutput({ continue: true, suppressOutput: true });
+      emit({ continue: true, suppressOutput: true });
       return;
     }
 
@@ -272,7 +287,7 @@ async function main() {
     const label = repeats
       ? `recalled ${fresh.length} new ${tok}${gray(` · ${repeats} already in context`)}`
       : `recalled ${fresh.length} ${fresh.length === 1 ? 'memory' : 'memories'} ${tok}`;
-    writeOutput({
+    emit({
       systemMessage: `${BRAND} ${gray('·')} ${label}`,
       hookSpecificOutput: {
         hookEventName: 'UserPromptSubmit',
@@ -291,10 +306,10 @@ async function main() {
       err?.cause?.name === 'TimeoutError' ||
       err?.cause?.name === 'AbortError'
     ) {
-      writeOutput({ continue: true, suppressOutput: true });
+      emit({ continue: true, suppressOutput: true });
       return;
     }
-    writeOutput({
+    emit({
       systemMessage: `${BRAND} ${gray('·')} ${red(`recall failed: ${getUserFriendlyError(err).slice(0, 80)}`)}`,
       continue: true,
       suppressOutput: true,
@@ -302,6 +317,25 @@ async function main() {
   }
 }
 
+// Backstop for anything the search timeout does not cover (a stalled stdin, a
+// hung token lookup): answer silently and exit before the host gives up.
+async function main() {
+  const watchdog = setTimeout(
+    () => {
+      emit({ continue: true, suppressOutput: true });
+      // A token refresh in flight must land before the process exits, or the
+      // rotated refresh token is lost.
+      settleAuth().finally(() => process.stdout.write('', () => process.exit(0)));
+    },
+    Math.max(1, remainingMs()),
+  );
+  try {
+    await recall();
+  } finally {
+    clearTimeout(watchdog);
+  }
+}
+
 main().catch(() => {
-  writeOutput({ continue: true, suppressOutput: true });
+  emit({ continue: true, suppressOutput: true });
 });

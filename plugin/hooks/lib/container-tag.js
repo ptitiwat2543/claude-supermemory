@@ -1,9 +1,8 @@
-const { execSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { loadProjectConfig } = require('./project-config');
-const { getGitRoot } = require('./git-utils');
+const { getGitOriginUrl, getGitRoot } = require('./git-utils');
 
 function sha256(input) {
   return crypto.createHash('sha256').update(input).digest('hex').slice(0, 16);
@@ -49,12 +48,12 @@ function getGitRepoInfo(cwd) {
     return repoInfoCache.get(cwd);
   }
   try {
-    const remoteUrl = execSync('git remote get-url origin', {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    }).trim();
+    const remoteUrl = getGitOriginUrl(cwd);
+    if (!remoteUrl) {
+      const result = { name: null, normalizedRemote: null };
+      repoInfoCache.set(cwd, result);
+      return result;
+    }
     const normalizedRemote = normalizeGitRemote(remoteUrl);
     const displayRemote = remoteUrl.replace(/\/+$/, '').replace(/\.git$/i, '');
     const separator = Math.max(

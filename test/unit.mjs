@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   utimesSync,
@@ -63,7 +64,18 @@ function makeRepo(t, name = 'Example Project') {
   mkdirSync(repo, { recursive: true });
   mkdirSync(home, { recursive: true });
   const git = (args) => {
-    const result = spawnSync('git', args, { cwd: repo, encoding: 'utf-8' });
+    const result = spawnSync('git', args, {
+      cwd: repo,
+      encoding: 'utf-8',
+      env: {
+        ...Object.fromEntries(
+          Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)),
+        ),
+        HOME: home,
+        USERPROFILE: home,
+        GIT_CONFIG_NOSYSTEM: '1',
+      },
+    });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
@@ -94,7 +106,7 @@ function readTags(cwd, home) {
   return JSON.parse(result.stdout);
 }
 
-const HOST_ENV = /^(CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SESSION_ATTENDED|CONDUCTOR_.*|VK_WORKSPACE_ID|SUPERMEMORY_(CAPTURE|DEDUPE)_.*)$/;
+const HOST_ENV = /^(CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SESSION_ATTENDED|CONDUCTOR_.*|VK_WORKSPACE_ID|SUPERMEMORY_.*)$/;
 
 function runHook(name, input, env = {}) {
   const hostless = Object.fromEntries(
@@ -190,6 +202,126 @@ describe('container tags', () => {
   });
 });
 
+describe('git project resolution', () => {
+  // Git settings that would leak in from the machine running the tests.
+  const AMBIENT_GIT = /^(GIT_.*|SUPERMEMORY_ISOLATE_WORKTREES|XDG_CONFIG_HOME)$/i;
+
+  function isolatedEnv(home, extraEnv = {}) {
+    const inherited = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !AMBIENT_GIT.test(key)),
+    );
+    return { ...inherited, HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: '1', ...extraEnv };
+  }
+
+  // Runs the resolvers in a fresh process (as a hook would), asking each
+  // question three times, and reports how many git processes that started.
+  function resolveInFreshProcess(cwd, home, extraEnv = {}) {
+    const modulePath = join(HOOKS_DIR, 'lib', 'git-utils.js');
+    const script = `
+      const cp = require('node:child_process');
+      let spawns = 0;
+      const execSync = cp.execSync;
+      cp.execSync = (...args) => { spawns += 1; return execSync(...args); };
+      const git = require(${JSON.stringify(modulePath)});
+      const cwd = process.argv[1];
+      let root;
+      let origin;
+      for (let i = 0; i < 3; i += 1) {
+        root = git.getGitRoot(cwd);
+        origin = git.getGitOriginUrl(cwd);
+      }
+      console.log(JSON.stringify({ root, origin, spawns }));
+    `;
+    const result = spawnSync('node', ['-e', script, cwd], {
+      cwd,
+      encoding: 'utf-8',
+      env: isolatedEnv(home, extraEnv),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+
+  const real = (p) => realpathSync.native(p);
+
+  function cli(cwd, home, args) {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf-8', env: isolatedEnv(home) });
+    return result.status === 0 ? result.stdout.trim() : null;
+  }
+
+  test('matches git for root and origin and asks each question once', (t) => {
+    const { repo, git, home } = makeRepo(t, 'repo');
+    git(['add', 'README.md']);
+    git(['commit', '-m', 'initial']);
+    mkdirSync(join(repo, 'src', 'deep'), { recursive: true });
+    const worktree = join(repo, '..', 'linked');
+    git(['worktree', 'add', '--detach', worktree, 'HEAD']);
+
+    const expectedRoot = real(cli(repo, home, ['rev-parse', '--show-toplevel']));
+    const expectedOrigin = cli(repo, home, ['remote', 'get-url', 'origin']);
+    for (const cwd of [repo, join(repo, 'src', 'deep'), worktree]) {
+      const found = resolveInFreshProcess(cwd, home);
+      assert.equal(real(found.root), expectedRoot, cwd);
+      assert.equal(found.origin, expectedOrigin, cwd);
+      assert.ok(found.spawns <= 2, `${cwd} started ${found.spawns} git processes`);
+    }
+  });
+
+  test('resolves the repository root from inside the .git folder', (t) => {
+    const { repo, git, home } = makeRepo(t, 'repo');
+    git(['add', 'README.md']);
+    git(['commit', '-m', 'initial']);
+    const found = resolveInFreshProcess(join(repo, '.git'), home);
+    assert.equal(real(found.root), real(repo));
+    assert.equal(found.origin, cli(repo, home, ['remote', 'get-url', 'origin']));
+  });
+
+  test('keeps a linked worktree on its own top level when worktrees are isolated', (t) => {
+    const { repo, git, home } = makeRepo(t, 'repo');
+    git(['add', 'README.md']);
+    git(['commit', '-m', 'initial']);
+    const worktree = join(repo, '..', 'linked');
+    git(['worktree', 'add', '--detach', worktree, 'HEAD']);
+    const found = resolveInFreshProcess(worktree, home, { SUPERMEMORY_ISOLATE_WORKTREES: 'true' });
+    assert.equal(real(found.root), real(cli(worktree, home, ['rev-parse', '--show-toplevel'])));
+    assert.ok(found.spawns <= 2);
+  });
+
+  test('reports no root and no origin outside a work tree, and no origin for a bare repo', (t) => {
+    const home = makeTempDir(t, 'home');
+    const outside = resolveInFreshProcess(makeTempDir(t, 'plain'), home);
+    assert.equal(outside.root, null);
+    assert.equal(outside.origin, null);
+
+    const bare = join(makeTempDir(t, 'bare'), 'bare.git');
+    spawnSync('git', ['init', '--bare', bare], { env: isolatedEnv(home) });
+    const found = resolveInFreshProcess(bare, home);
+    assert.equal(found.root, null);
+    assert.equal(found.origin, null);
+  });
+
+  test('does not invent an origin that git does not report', (t) => {
+    const { repo, git, home } = makeRepo(t);
+    git(['remote', 'remove', 'origin']);
+    writeFileSync(
+      join(home, '.gitconfig'),
+      '[remote "origin"]\n\turl = git@example.com:acme/global-only.git\n',
+    );
+    assert.equal(cli(repo, home, ['remote', 'get-url', 'origin']), null);
+    assert.equal(resolveInFreshProcess(repo, home).origin, null);
+  });
+
+  test('follows URL rewrites exactly as git does', (t) => {
+    const { repo, home } = makeRepo(t);
+    writeFileSync(
+      join(home, '.gitconfig'),
+      '[url "https://github.com/"]\n\tinsteadOf = git@github.com:\n',
+    );
+    const expected = cli(repo, home, ['remote', 'get-url', 'origin']);
+    assert.equal(expected, 'https://github.com/acme/Example.Project.git');
+    assert.equal(resolveInFreshProcess(repo, home).origin, expected);
+  });
+});
+
 describe('recall-directive hook', () => {
   test('searches with the prompt and injects the top matches', async (t) => {
     const { repo, home } = makeRepo(t);
@@ -246,6 +378,52 @@ describe('recall-directive hook', () => {
     assert.equal(state.search.count, 1);
     assert.equal(state.search.results, 4);
     assert.equal(state.search.memories, 4);
+  });
+
+  test('answers silently before the host timeout when the API never responds', async (t) => {
+    const { repo, home } = makeRepo(t);
+    mkdirSync(join(home, '.supermemory-claude'), { recursive: true });
+    writeFileSync(
+      join(home, '.supermemory-claude', 'credentials.json'),
+      JSON.stringify({ apiKey: 'sm_test_key_0123456789abcdef' }),
+    );
+    const stub = await startStubServer(t, () => {});
+    const started = Date.now();
+    const { code, stdout } = await runHook(
+      'recall-directive.js',
+      { session_id: 'hung', cwd: repo, prompt: 'continue the database work from before' },
+      { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url },
+    );
+    assert.equal(code, 0);
+    assert.ok(Date.now() - started < 4800, 'must finish inside the 5 s hook timeout');
+    assert.deepEqual(JSON.parse(stdout), { continue: true, suppressOutput: true });
+  });
+
+  test('counts the deadline from process start when the process starts slowly', async (t) => {
+    const { repo, home } = makeRepo(t);
+    mkdirSync(join(home, '.supermemory-claude'), { recursive: true });
+    writeFileSync(
+      join(home, '.supermemory-claude', 'credentials.json'),
+      JSON.stringify({ apiKey: 'sm_test_key_0123456789abcdef' }),
+    );
+    const stub = await startStubServer(t, () => {});
+    const slowStart = join(makeTempDir(t, 'preload'), 'slow-start.cjs');
+    writeFileSync(slowStart, 'const end = Date.now() + 3000; while (Date.now() < end) {}\n');
+    const started = Date.now();
+    const { code, stdout } = await runHook(
+      'recall-directive.js',
+      { session_id: 'slow-start', cwd: repo, prompt: 'continue the database work from before' },
+      {
+        HOME: home,
+        USERPROFILE: home,
+        SUPERMEMORY_API_URL: stub.url,
+        NODE_OPTIONS: `--require ${slowStart.replace(/\\/g, '/')}`,
+      },
+    );
+    assert.equal(code, 0);
+    // A search budget counted from the request would end near 3 s + 4 s.
+    assert.ok(Date.now() - started < 5000, 'must finish inside the 5 s hook timeout');
+    assert.deepEqual(JSON.parse(stdout), { continue: true, suppressOutput: true });
   });
 
   test('skips trivial prompts and slash commands without an API call', async (t) => {
@@ -1010,7 +1188,12 @@ describe('mcp proxy', () => {
   function runProxy(t, env, lines, options = {}) {
     return new Promise((resolve, reject) => {
       const child = spawn('node', [join(HOOKS_DIR, 'mcp-proxy.js')], {
-        env: { ...process.env, ...env },
+        env: {
+          ...Object.fromEntries(
+            Object.entries(process.env).filter(([key]) => !HOST_ENV.test(key)),
+          ),
+          ...env,
+        },
         cwd: options.cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
